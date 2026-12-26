@@ -19,7 +19,7 @@ Three subcommands across two data sources (ROM file vs live emulator):
     moving, to build a per-chapter corpus.
 
 ROM addresses default to vanilla FE8 US ([BE8E]); override with --*-addr flags
-for other regions or ROM hacks. See scripts/README.md for the workflow.
+for other regions or ROM hacks. See EXTRACTION_README.md for the workflow.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ import argparse
 import glob
 import json
 import os
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 import fe8_names as names
@@ -43,6 +44,11 @@ TERRAIN_COUNT = 0x41  # 65 terrain types
 DEFAULT_CHARACTERS = (0x08803D64, 0x34, 0x100)
 DEFAULT_CLASSES = (0x08807164, 0x54, 0x7F)
 DEFAULT_ITEMS = (0x08809B10, 0x24, 0xCE)
+
+# `TerrainTable_HealAmount` (vanilla FE8 US): u8[0x41] indexed by terrain id,
+# the fraction/amount of max HP a tile restores at turn start (0 = no healing).
+# This is the one per-terrain effect not stored in the ClassData terrain tables.
+DEFAULT_TERRAIN_HEAL = 0x0880C744
 
 # Chapter data (vanilla FE8 US). `gChapterDataTable` is an array of
 # `struct ROMChapterData` (stride 0x94); `gChapterDataAssetTable` is a flat
@@ -124,6 +130,32 @@ CANONICAL_CHAPTERS = {
     0x3D: ("E11", "Eirika Ch11: Creeping Darkness"),
     0x3E: ("I11", "Ephraim Ch11: Phantom Ship"),
 }
+
+# Map each canonical chapter tag (the CANONICAL_CHAPTERS value[0]) to the id of
+# its labeled-map image under data/maps/labels/<id>.json. Those label files --
+# derived from the serenesforest highlight maps -- are the ground truth for
+# which tiles actually hold a unit at turn 1, split by faction (player / enemy /
+# ally). `all-chapters` uses them to drop cutscene-only actors and fix the tiles
+# of units a cutscene displaced (see reconcile_units_with_labels). Chapters with
+# no labeled map (Tower of Valni, Lagdou Ruins, Castle Frelia, Malkaen Coast,
+# debug maps) are intentionally absent and simply skip reconciliation. Both
+# routes of a shared late-game map (Ch17-21x) point at the same single label id.
+CHAPTER_TO_MAP = {
+    "Prologue": "0", "Ch1": "1", "Ch2": "2", "Ch3": "3", "Ch4": "4",
+    "Ch5x": "5x", "Ch5": "5", "Ch6": "6", "Ch7": "7", "Ch8": "8",
+    "E9": "9a", "E10": "10a", "E11": "11a", "E12": "12a", "E13": "13a",
+    "E14": "14a", "E15": "15a", "E16": "16a", "E17": "17", "E18": "18",
+    "E19": "19", "E20": "20", "E21": "21", "E21x": "21x",
+    "I9": "9b", "I10": "10b", "I11": "11b", "I12": "12b", "I13": "13b",
+    "I14": "14b", "I15": "15b", "I16": "16b", "I17": "17", "I18": "18",
+    "I19": "19", "I20": "20", "I21": "21", "I21x": "21x",
+}
+
+# data/maps/labels lives at the repo root; resolve it relative to this file so
+# the default works regardless of the caller's working directory.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_LABELS_DIR = os.path.normpath(
+    os.path.join(_SCRIPT_DIR, "..", "..", "data", "maps", "labels"))
 
 # struct ROMChapterData offsets.
 CH_INTERNAL_NAME = 0x00   # const char*
@@ -548,6 +580,82 @@ def _write_json(path: str, obj: Any) -> None:
     print(f"wrote {path}")
 
 
+def build_terrain_table(class_entries: List[Dict[str, Any]], rom: Rom,
+                        heal_addr: int) -> Dict[str, Any]:
+    """Consolidate all per-terrain behaviour into one terrain-indexed table.
+
+    The ClassData terrain tables (avoid/defense/resistance/move_cost) are stored
+    redundantly on every class; this transposes them into one entry per terrain
+    id plus:
+      * `avoid`/`defense` -- the GROUND-unit bonus. 17 flier classes (listed in
+        `flier_class_ids`) use an all-zero avoid/defense table, i.e. fliers get
+        no terrain avoid/defense; apply that as a rule for those classes.
+      * `resistance` -- identical for every class, so a single value is exact.
+      * `healing` -- from `TerrainTable_HealAmount` (not in ClassData at all).
+      * move cost -- classes collapse to a handful of movement profiles, emitted
+        once in `movement_groups` (keyed by a representative class) with a
+        `class_movement_group` map; cost[terrain_id] == -1 means impassable.
+    """
+    import collections
+
+    def dominant(key: str) -> List[int]:
+        c = collections.Counter(tuple(e[key]) for e in class_entries if e.get(key))
+        return list(c.most_common(1)[0][0])
+
+    avoid, defense, resist = dominant("terrain_avoid"), dominant("terrain_defense"), \
+        dominant("terrain_resistance")
+    heal = [rom.u8(heal_addr + i) for i in range(TERRAIN_COUNT)]
+    flier_ids = sorted(e["id"] for e in class_entries
+                       if e.get("terrain_avoid") and set(e["terrain_avoid"]) == {0})
+
+    # Group classes by identical move-cost profile; name each group after its
+    # lowest-id member (a stable, unique, human-readable key).
+    by_profile: Dict[tuple, List[Dict[str, Any]]] = collections.OrderedDict()
+    for e in class_entries:
+        if e.get("move_cost"):
+            by_profile.setdefault(tuple(e["move_cost"]), []).append(e)
+    movement_groups: Dict[str, Any] = {}
+    class_movement_group: Dict[str, str] = {}
+    for profile, members in by_profile.items():
+        members = sorted(members, key=lambda m: m["id"])
+        key = names.class_name(members[0]["id"]).lower()
+        movement_groups[key] = {
+            "cost": list(profile),
+            "class_ids": [m["id"] for m in members],
+            "classes": [m["name"] for m in members],
+        }
+        for m in members:
+            class_movement_group[str(m["id"])] = key
+
+    entries = []
+    for tid in range(TERRAIN_COUNT):
+        entries.append({
+            "id": tid,
+            "name": names.terrain_name(tid),
+            "avoid": avoid[tid],
+            "defense": defense[tid],
+            "resistance": resist[tid],
+            "healing": heal[tid],
+            "impassable_all": all(g["cost"][tid] == -1 for g in movement_groups.values()),
+        })
+
+    return {
+        "source": None,  # set by the caller (cmd_tables)
+        "terrain_count": TERRAIN_COUNT,
+        "heal_table_address": f"{heal_addr:#010x}",
+        "notes": (
+            "avoid/defense are the ground-unit bonus; the classes in "
+            "flier_class_ids ignore terrain avoid/defense (treat as 0). "
+            "resistance and healing are class-invariant. For move cost, look up "
+            "class_movement_group[class_id] then movement_groups[group].cost[terrain_id] "
+            "(-1 = impassable to that group)."),
+        "flier_class_ids": flier_ids,
+        "movement_groups": movement_groups,
+        "class_movement_group": class_movement_group,
+        "entries": entries,
+    }
+
+
 def cmd_tables(args: argparse.Namespace) -> None:
     with open(args.rom, "rb") as f:
         rom = Rom(f.read())
@@ -557,8 +665,10 @@ def cmd_tables(args: argparse.Namespace) -> None:
         ("items", parse_items, args.items_addr),
         ("characters", parse_characters, args.characters_addr),
     ]
+    parsed: Dict[str, List[Dict[str, Any]]] = {}
     for name, parser, (addr, stride, count) in jobs:
         entries = parser(rom, addr, stride, count)
+        parsed[name] = entries
         _write_json(os.path.join(args.out, f"{name}.json"), {
             "source": os.path.basename(args.rom),
             "address": f"{addr:#010x}",
@@ -566,6 +676,11 @@ def cmd_tables(args: argparse.Namespace) -> None:
             "count": count,
             "entries": entries,
         })
+
+    # Consolidated per-terrain table (names + avoid/def/res + heal + move groups).
+    terrain = build_terrain_table(parsed["classes"], rom, args.terrain_heal_addr)
+    terrain["source"] = os.path.basename(args.rom)
+    _write_json(os.path.join(args.out, "terrain.json"), terrain)
 
 
 # ---------------------------------------------------------------------------
@@ -763,13 +878,11 @@ def _parse_unit_def(rom: Rom, addr: int, map_w: int, map_h: int) -> Dict[str, An
         "class": names.class_name(class_id),
         # Turn-1 position. The opening event places a unit in up to three steps:
         # load (`load_*` tile) -> REDA intro-walk -> event MOVE. `x`/`y` is the
-        # resolved tile after whichever steps apply, and `pos_source` records
-        # which one won: "move" (an event MOVE set it -- most reliable), "reda"
-        # (ended its intro-walk here), "load" (never moved), or "hidden" (moved
-        # off-map to (0,0) during a cutscene -- real tile not statically known).
-        # `collect_chapter_units` overwrites x/y/pos_source/hidden/walks_in when
-        # it executes a MOVE targeting this unit; the values here are the pre-MOVE
-        # (load + intro-walk) state.
+        # resolved tile after whichever steps apply. `load_x`/`load_y`/`walks_in`/
+        # `pos_source` are working fields the MOVE interpreter and the label
+        # reconciler consume (how/whence the tile was derived); they are stripped
+        # by `_strip_internal_fields` before the chapter JSON is written, so they
+        # never appear in the output.
         "x": x,
         "y": y,
         "load_x": load_x,
@@ -779,7 +892,6 @@ def _parse_unit_def(rom: Rom, addr: int, map_w: int, map_h: int) -> Dict[str, An
         "walks_in": walked,
         "level": (packed >> 3) & 0x1F,
         "autolevel": bool(packed & 0x1),
-        "gen_monster": bool((pos >> 12) & 0x1),
         "item_drop": bool((pos >> 13) & 0x1),
         "items": [{"id": it, "name": names.item_name(it)} for it in items],
         # UnitDefinition.ai[4] (offset 0x10): the unit's starting AI setup.
@@ -962,6 +1074,175 @@ def _position_flags(units: List[Dict[str, Any]]) -> Dict[str, Any]:
             "stacked_units": stacked, "warnings": warnings}
 
 
+# ---------------------------------------------------------------------------
+# Cross-verification against the labeled highlight maps (data/maps/labels)
+# ---------------------------------------------------------------------------
+# The statically parsed opening-event placements are good but imperfect: a
+# chapter's intro cutscene can park real units off-map (``hidden``) or walk in
+# extra actors that are never turn-1 combatants. The labeled maps record exactly
+# which tiles hold a unit at turn 1 (per faction), so we use them to (a) drop
+# ROM units that don't correspond to any labeled tile (cutscene-only), and
+# (b) move units whose cutscene-displaced tile is wrong onto the labeled tile
+# of the matching character/class.
+
+# ROM class names are fireemblem8u decomp constants (e.g. "ARMOR_KNIGHT",
+# "CAVALIER_F", "ENTOUMBED"); the labels use the game's display names ("Knight",
+# "Cavalier", "Entombed"). Canonicalising both to a lowercase alnum token with a
+# few synonyms lets them compare equal.
+_CLASS_SYNONYMS = {
+    "armorknight": "knight", "entoumbed": "entombed", "mauthedog": "mauthedoog",
+    "falconknight": "falcoknight", "bonewalkerbow": "bonewalker",
+    "wightbow": "wight", "gorgonegg": "gorgon", "gorgonegg2": "gorgon",
+}
+
+
+def _canon(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def _canon_class(s: str) -> str:
+    c = (s or "").lower().strip()
+    c = re.sub(r"(_f|_t1|_t2|_2|_bow|_used|_empty|_myrrh)$", "", c)  # gender/tier/variant
+    c = re.sub(r"[^a-z0-9]", "", c).replace("allied", "")
+    if c.startswith("civilian"):
+        return "civilian"
+    return _CLASS_SYNONYMS.get(c, c)
+
+
+def _entry_from_label(e: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalise one label tile into {pos, text_canon, class_canon, is_reinf}."""
+    text = e.get("label", "") or ""
+    low = text.lower()
+    if "boss" in low and " - " in text and "," in text:
+        after = text.split(",", 1)[1].strip()          # "Fighter LV 4 ..."
+        tok = after.split(" ", 1)[0] if after else ""   # class word; boss matched by name
+    else:
+        tok = text.split("(")[0].split(",")[0].strip()  # "Fighter (Drops ...)" -> "Fighter"
+    return {
+        "pos": (e["pos"][0], e["pos"][1]),
+        "text_canon": _canon(text),
+        "class_canon": _canon_class(tok),
+        "is_reinf": "reinforcement" in low,
+    }
+
+
+def _label_faction_entries(label: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
+    """Group a label file's unit tiles by the ROM faction they belong to.
+
+    blue  <- deployment + player_units      (player phase)
+    green <- ally_units                      (ally/NPC phase)
+    red   <- enemy_units                     (enemy phase; purple reuses this)
+    The ``other`` role (items, shops, ballistae, terrain hazards, desert) holds
+    no units and is ignored.
+    """
+    roles = label.get("roles", {})
+    out: Dict[str, List[Dict[str, Any]]] = {"blue": [], "green": [], "red": []}
+    for role in ("deployment", "player_units"):
+        out["blue"] += [_entry_from_label(e) for e in roles.get(role, [])]
+    out["green"] += [_entry_from_label(e) for e in roles.get("ally_units", [])]
+    out["red"] += [_entry_from_label(e) for e in roles.get("enemy_units", [])]
+    return out
+
+
+def _manh(a, b) -> int:
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def _match_score(u: Dict[str, Any], entry: Dict[str, Any]) -> int:
+    """How strongly ROM unit ``u`` matches a label ``entry``: 2 name, 1 class, 0 none."""
+    if u["char_id"] < GENERIC_CHAR_BASE:            # a named character (lord/boss/recruit)
+        cc = _canon(u["char"])
+        if cc and entry["text_canon"] and cc in entry["text_canon"]:
+            return 2
+    if entry["class_canon"] and _canon_class(u["class"]) == entry["class_canon"]:
+        return 1
+    return 0
+
+
+def reconcile_units_with_labels(units: List[Dict[str, Any]],
+                                label: Dict[str, Any]) -> tuple:
+    """Reconcile statically parsed units against a labeled map's turn-1 tiles.
+
+    For each faction (blue/green/red; purple is treated as red):
+      1. Exact: a unit already standing on a labeled tile of its faction is kept
+         as-is (``label_match`` = "exact").
+      2. Correct: a leftover unit is moved onto the best unused *non-reinforcement*
+         labeled tile whose character (name) or class matches it; player units
+         also fall back to the nearest free deployment tile (``label_match`` =
+         "corrected", ``pos_source`` = "label"). This fixes cutscene-displaced
+         and off-map ``hidden`` units.
+      3. Drop: any remaining unmatched unit only appears in the opening cutscene
+         and is removed (recorded in the report).
+
+    Returns (kept_units_in_original_order, report).
+    """
+    entries = _label_faction_entries(label)
+    target_fac = {"blue": "blue", "green": "green", "red": "red", "purple": "red"}
+
+    by_fac: Dict[str, List[Dict[str, Any]]] = {}
+    for u in units:
+        by_fac.setdefault(target_fac.get(u["faction"], u["faction"]), []).append(u)
+
+    keep_ids = set()
+    corrections: List[Dict[str, Any]] = []
+    removed: List[Dict[str, Any]] = []
+    n_exact = 0
+
+    for fac, fac_units in by_fac.items():
+        ents = entries.get(fac, [])
+        all_pos = {e["pos"] for e in ents}
+        used: set = set()
+        deferred: List[Dict[str, Any]] = []
+        for u in fac_units:
+            p = (u["x"], u["y"])
+            if p in all_pos and p not in used:
+                used.add(p)
+                u["label_match"] = "exact"
+                keep_ids.add(id(u))
+                n_exact += 1
+            else:
+                deferred.append(u)
+
+        remaining = [e for e in ents if not e["is_reinf"] and e["pos"] not in used]
+        for u in deferred:
+            load = (u.get("load_x", u["x"]), u.get("load_y", u["y"]))
+            scored = sorted(
+                ((_match_score(u, e), -_manh(load, e["pos"]), i, e)
+                 for i, e in enumerate(remaining)),
+                reverse=True)
+            chosen = None
+            if scored and scored[0][0] > 0:
+                chosen = scored[0][3]
+            elif fac == "blue" and remaining:          # any free placement tile fits a player unit
+                chosen = min(remaining, key=lambda e: _manh(load, e["pos"]))
+            if chosen is not None:
+                corrections.append({"faction": u["faction"], "char": u["char"],
+                                    "class": u["class"], "from": [u["x"], u["y"]],
+                                    "to": list(chosen["pos"])})
+                u["x"], u["y"] = chosen["pos"]
+                u["hidden"] = False
+                u["pos_source"] = "label"
+                u["label_match"] = "corrected"
+                remaining.remove(chosen)
+                keep_ids.add(id(u))
+            else:
+                u["label_match"] = "cutscene_only"
+                removed.append({"faction": u["faction"], "char_id": u["char_id"],
+                                "char": u["char"], "class": u["class"],
+                                "x": u["x"], "y": u["y"], "hidden": u.get("hidden")})
+
+    kept = [u for u in units if id(u) in keep_ids]
+    report = {
+        "exact": n_exact,
+        "corrected": len(corrections),
+        "removed": len(removed),
+        "kept": len(kept),
+        "corrections": corrections,
+        "removed_units": removed,
+    }
+    return kept, report
+
+
 def _build_script_bounds(rom: Rom, addr: int, stride: int, count: int,
                          asset_table: int) -> List[int]:
     """Sorted set of every event-script pointer across all chapters.
@@ -981,6 +1262,110 @@ def _build_script_bounds(rom: Rom, addr: int, stride: int, count: int,
     return sorted(ptrs)
 
 
+# Working fields the opening-event / label pipeline needs internally but that
+# are not part of the published schema; removed before each chapter is written.
+_INTERNAL_UNIT_FIELDS = ("load_x", "load_y", "pos_source", "walks_in")
+LUCK_MAX = 30  # FE8 has no per-class luck cap; the engine caps luck at 30.
+
+
+def _strip_internal_fields(units: List[Dict[str, Any]]) -> None:
+    for u in units:
+        for k in _INTERNAL_UNIT_FIELDS:
+            u.pop(k, None)
+
+
+def _static_unit_stats(char: Dict[str, Any], cls: Dict[str, Any]) -> Dict[str, int]:
+    """Deterministic turn-1 stats for a *non-autoleveled* unit.
+
+    When a UnitDefinition's autolevel bit is clear, the engine never rolls any
+    growths: the unit is placed with exactly its base stats, which are the
+    class base plus the character base for each stat (luck comes from the
+    character only; CON = class CON + character CON; MOV is class-only), then
+    clamped to the class's stat caps. That makes the full stat line recoverable
+    offline from the ROM tables -- no emulator or RNG needed. (Autoleveled units,
+    i.e. nearly all generic enemies, depend on per-level growth rolls and are
+    therefore NOT statically determinable; callers skip them.)
+    """
+    cb, lb, mx = char["bases"], cls["bases"], cls["maxes"]
+
+    def cap(v: int, m: int) -> int:
+        return min(v, m) if m else v
+
+    return {
+        "hp": cap(lb["hp"] + cb["hp"], mx["hp"]),
+        "pow": cap(lb["pow"] + cb["pow"], mx["pow"]),
+        "skl": cap(lb["skl"] + cb["skl"], mx["skl"]),
+        "spd": cap(lb["spd"] + cb["spd"], mx["spd"]),
+        "def": cap(lb["def"] + cb["def"], mx["def"]),
+        "res": cap(lb["res"] + cb["res"], mx["res"]),
+        "lck": min(cb["lck"], LUCK_MAX),
+        "con": cap(cls["base_con"] + cb["con"], mx["con"]),
+        "mov": cls["base_mov"],
+    }
+
+
+def _expected_unit_stats(char: Dict[str, Any], cls: Dict[str, Any],
+                         level: int) -> Dict[str, int]:
+    """Expected (mean) turn-1 stats for an *autoleveled* unit at `level`.
+
+    Autoleveled units have no fixed stat line -- the engine rolls each stat's
+    growth once per level gained. The exact result is RNG, but the expectation is
+    deterministic: stat = base + growth_rate% * levels / 100, rounded and capped,
+    where the base is class+character bases, the growth is class+character
+    growths, and levels = level - 1 (growths applied once per level above 1). CON
+    and MOV don't grow. This is the NORMAL-mode value; Hard mode adds extra
+    autolevels (see cmd docstring) and is not modelled here.
+    """
+    cb, lb, mx = char["bases"], cls["bases"], cls["maxes"]
+    cg, lg = char["growths"], cls["growths"]
+    n = max(level - 1, 0)
+
+    def est(base: int, growth: int, m: int) -> int:
+        v = int(round(base + growth * n / 100.0))
+        return min(v, m) if m else v
+
+    return {
+        "hp": est(lb["hp"] + cb["hp"], lg["hp"] + cg["hp"], mx["hp"]),
+        "pow": est(lb["pow"] + cb["pow"], lg["pow"] + cg["pow"], mx["pow"]),
+        "skl": est(lb["skl"] + cb["skl"], lg["skl"] + cg["skl"], mx["skl"]),
+        "spd": est(lb["spd"] + cb["spd"], lg["spd"] + cg["spd"], mx["spd"]),
+        "def": est(lb["def"] + cb["def"], lg["def"] + cg["def"], mx["def"]),
+        "res": est(lb["res"] + cb["res"], lg["res"] + cg["res"], mx["res"]),
+        "lck": est(cb["lck"], lg["lck"] + cg["lck"], LUCK_MAX),
+        "con": min(cls["base_con"] + cb["con"], mx["con"]),
+        "mov": cls["base_mov"],
+    }
+
+
+def _attach_unit_stats(units: List[Dict[str, Any]],
+                       chars_by_id: Dict[int, Dict[str, Any]],
+                       classes_by_id: Dict[int, Dict[str, Any]]) -> None:
+    """Attach a stat line to every non-player unit (in place).
+
+    Fixed (non-autolevel) units get exact `stats` (`stats_source` = "fixed");
+    autoleveled units get mean `stats` from their growths (`stats_source` =
+    "autolevel_expected") -- an estimate, since the real roll is RNG. `max_hp`/
+    `cur_hp` mirror the stat line's HP either way. Player units are skipped (their
+    stats depend on the player's run: join level, prior autolevels, boosters).
+    """
+    for u in units:
+        if u.get("faction") == "blue":
+            continue
+        char = chars_by_id.get(u["char_id"])
+        cls = classes_by_id.get(u["class_id"])
+        if char is None or cls is None:
+            continue
+        if u.get("autolevel"):
+            stats = _expected_unit_stats(char, cls, u.get("level", 1))
+            u["stats_source"] = "autolevel_expected"
+        else:
+            stats = _static_unit_stats(char, cls)
+            u["stats_source"] = "fixed"
+        u["stats"] = stats
+        u["max_hp"] = stats["hp"]
+        u["cur_hp"] = stats["hp"]
+
+
 def cmd_all_chapters(args: argparse.Namespace) -> None:
     with open(args.rom, "rb") as f:
         rom = Rom(f.read())
@@ -993,6 +1378,11 @@ def cmd_all_chapters(args: argparse.Namespace) -> None:
     valid_classes = {rom.u8(ca_addr + j * ca_stride + 0x04) for j in range(ca_count)}
     valid_classes.discard(0)
     script_ptrs = _build_script_bounds(rom, addr, stride, count, asset_table)
+
+    # Base-stat tables, indexed by id, for offline stat reconstruction of
+    # non-autoleveled enemy/ally units (see _attach_static_stats).
+    classes_by_id = {c["id"]: c for c in parse_classes(rom, *DEFAULT_CLASSES)}
+    chars_by_id = {c["id"]: c for c in parse_characters(rom, *DEFAULT_CHARACTERS)}
 
     # Regenerate cleanly: drop any stale chapter JSON from a previous run so the
     # relabeled/renamed files don't leave duplicates behind (the filename scheme
@@ -1026,7 +1416,27 @@ def cmd_all_chapters(args: argparse.Namespace) -> None:
         event_group = _asset_ptr(rom, asset_table, rom.u8(b + CH_EVENT_DATA_ID))
         units = collect_chapter_units(rom, event_group, script_ptrs, valid_classes,
                                       terrain["w"], terrain["h"])
+
+        # Cross-verify against the labeled highlight map (if one exists for this
+        # chapter): drop cutscene-only actors and fix cutscene-displaced tiles so
+        # `units` reflects the real turn-1 board. Done before `_position_flags`
+        # so the confidence summary describes the cleaned placements.
+        label_recon = None
+        map_id = CHAPTER_TO_MAP.get(canon_tag)
+        if not args.no_label_reconcile and map_id:
+            label_path = os.path.join(args.labels_dir, f"{map_id}.json")
+            if os.path.isfile(label_path):
+                with open(label_path, encoding="utf-8") as lf:
+                    label = json.load(lf)
+                units, label_recon = reconcile_units_with_labels(units, label)
+                label_recon["map_id"] = map_id
+
         flags = _position_flags(units)
+
+        # Fill in stats for every non-player unit (exact for fixed units, mean
+        # for autoleveled ones), then drop the internal position-provenance fields.
+        _attach_unit_stats(units, chars_by_id, classes_by_id)
+        _strip_internal_fields(units)
 
         chapter = {
             "index": i,
@@ -1038,14 +1448,18 @@ def cmd_all_chapters(args: argparse.Namespace) -> None:
             "title_text_id": rom.u16(b + CH_TITLE_TEXT_ID),
             "map": terrain,
             # Turn-1 positions come from interpreting the opening event (load ->
-            # REDA intro-walk -> MOVE); see `collect_chapter_units`. Each unit's
-            # `pos_source` says which step set its tile and `hidden` flags units
-            # parked off-map by a cutscene. `position` summarises reliability:
-            # confidence "high" = every unit on a distinct, MOVE/REDA-resolved
-            # tile; "medium" = some units stack; "low" = some units are hidden
-            # (their real tiles need the live `chapter` bridge snapshot). Terrain
-            # is exact regardless.
+            # REDA intro-walk -> MOVE; see `collect_chapter_units`) and are then
+            # reconciled against the labeled map. `hidden` flags units a cutscene
+            # parked off-map. `position` summarises reliability: confidence
+            # "high" = every unit on a distinct resolved tile; "medium" = some
+            # units stack; "low" = some units are still hidden (their real tiles
+            # need the live `chapter` bridge snapshot). Terrain is exact regardless.
             "position": flags,
+            # Summary of the cross-check against data/maps/labels/<map_id>.json:
+            # how many units matched a labeled tile exactly, how many were moved
+            # onto the matching labeled tile, and which cutscene-only units were
+            # dropped. null when no labeled map exists for this chapter.
+            "label_reconciliation": label_recon,
             "units": units,
         }
         label = canon_tag or internal or f"chapter_{i:02d}"
@@ -1055,6 +1469,9 @@ def cmd_all_chapters(args: argparse.Namespace) -> None:
         tag = {"low": "  [LOW: %d hidden]" % flags["hidden_units"],
                "medium": "  [%d stacked]" % flags["stacked_units"],
                "high": ""}[flags["confidence"]]
+        if label_recon:
+            tag += "  [labels: %d ok, %d fixed, %d dropped]" % (
+                label_recon["exact"], label_recon["corrected"], label_recon["removed"])
         print(f"  {i:#04x} {label:14} {canon_name}: "
               f"{terrain['w']}x{terrain['h']}, {len(units)} unit(s){tag}")
         written += 1
@@ -1091,6 +1508,9 @@ def main() -> None:
                    metavar="ADDR:STRIDE:COUNT")
     t.add_argument("--characters-addr", type=_addr_triple, default=DEFAULT_CHARACTERS,
                    metavar="ADDR:STRIDE:COUNT")
+    t.add_argument("--terrain-heal-addr", type=lambda s: int(s, 0),
+                   default=DEFAULT_TERRAIN_HEAL, metavar="ADDR",
+                   help="TerrainTable_HealAmount address (u8[65] heal-per-terrain)")
     t.set_defaults(func=cmd_tables)
 
     c = sub.add_parser("chapter", help="snapshot the currently loaded chapter via the bridge")
@@ -1109,6 +1529,12 @@ def main() -> None:
                    metavar="ADDR:STRIDE:COUNT")
     a.add_argument("--asset-table", type=lambda s: int(s, 0), default=CHAPTER_ASSET_TABLE,
                    metavar="ADDR", help="gChapterDataAssetTable address")
+    a.add_argument("--labels-dir", default=DEFAULT_LABELS_DIR, metavar="DIR",
+                   help="directory of labeled-map JSON files used to drop cutscene-only "
+                        "units and fix displaced positions (default: data/maps/labels)")
+    a.add_argument("--no-label-reconcile", action="store_true",
+                   help="disable cross-verification against the labeled maps "
+                        "(keep the raw opening-event placements)")
     a.set_defaults(func=cmd_all_chapters)
 
     args = p.parse_args()

@@ -157,6 +157,36 @@ ITEM_NAMES: Dict[int, str] = _parse(_ITEMS_SRC, "ITEM_")
 CLASS_NAMES: Dict[int, str] = _parse(_CLASSES_SRC, "CLASS_")
 CHARACTER_NAMES: Dict[int, str] = _parse(_CHARACTERS_SRC, "CHARACTER_")
 
+# Terrain-type ids (0x00..0x40). Unlike the tables above these have no decomp
+# enum header with usable labels, so they are the community display names used
+# across FE8 docs/serenesforest. Entries marked * are magic/behavioural variants
+# of the preceding tile. 0x2C "Large Building" / 0x2E "Small Building" are the
+# impassable footprint tiles; the interactable square is the adjacent named tile.
+TERRAIN_NAMES: Dict[int, str] = {
+    0x00: "None",            0x01: "Plains",          0x02: "Road",
+    0x03: "Village",         0x04: "Village (shut)",  0x05: "House",
+    0x06: "Armory",          0x07: "Vendor",          0x08: "Arena",
+    0x09: "C Room",          0x0A: "Fort",            0x0B: "Gate (castle)",
+    0x0C: "Forest",          0x0D: "Thicket",         0x0E: "Sand",
+    0x0F: "Desert",          0x10: "River",           0x11: "Mountain",
+    0x12: "Peak",            0x13: "Bridge",          0x14: "Bridge (14)",
+    0x15: "Sea",             0x16: "Lake",            0x17: "Floor",
+    0x18: "Floor (magic)*",  0x19: "Fence",           0x1A: "Wall",
+    0x1B: "Wall (damaged)",  0x1C: "Rubble",          0x1D: "Pillar",
+    0x1E: "Door",            0x1F: "Throne",          0x20: "Chest (empty)",
+    0x21: "Chest",           0x22: "Roof",            0x23: "Gate",
+    0x24: "Church",          0x25: "Ruins",           0x26: "Cliff",
+    0x27: "Ballista",        0x28: "Ballista (long)", 0x29: "Ballista (killer)",
+    0x2A: "Ship (flat)",     0x2B: "Ship (wreck)",    0x2C: "Large Building",
+    0x2D: "Stairs",          0x2E: "Small Building",  0x2F: "Glacier",
+    0x30: "Arena (30)",      0x31: "Valley",          0x32: "Fence (32)",
+    0x33: "Snag",            0x34: "Bridge (snag)",   0x35: "Sky",
+    0x36: "Deeps",           0x37: "Ruins village*",  0x38: "Inn",
+    0x39: "Barrel",          0x3A: "Bone",            0x3B: "Dark",
+    0x3C: "Water",           0x3D: "Gunnels",         0x3E: "Deck",
+    0x3F: "Brace",           0x40: "Mast",
+}
+
 
 def item_name(index: int) -> str:
     return ITEM_NAMES.get(index, f"ITEM_{index:#04x}")
@@ -170,6 +200,10 @@ def character_name(index: int) -> str:
     return CHARACTER_NAMES.get(index, f"CHARACTER_{index:#04x}")
 
 
+def terrain_name(index: int) -> str:
+    return TERRAIN_NAMES.get(index, f"TERRAIN_{index:#04x}")
+
+
 if __name__ == "__main__":
     print(f"items: {len(ITEM_NAMES)}, classes: {len(CLASS_NAMES)}, "
-          f"characters: {len(CHARACTER_NAMES)}")
+          f"characters: {len(CHARACTER_NAMES)}, terrain: {len(TERRAIN_NAMES)}")
