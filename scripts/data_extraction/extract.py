@@ -9,9 +9,9 @@ Three subcommands across two data sources (ROM file vs live emulator):
     ids are annotated with decomp names via ``fe8_names``.
 
   * ``all-chapters`` -- statically reconstructs every chapter's terrain grid
-    (LZ77-decompressed map layer + tileset terrain lookup) and initial unit
-    placements (UnitDefinition arrays loaded by the opening event), writing one
-    JSON per chapter. No emulator needed.
+    (LZ77-decompressed map layer + tileset terrain lookup), initial unit
+    placements (UnitDefinition arrays loaded by the opening event), and
+    objective, writing one JSON per chapter. No emulator needed.
 
   * ``chapter`` -- snapshots the *currently loaded* chapter over the live
     ``fe8_state.lua`` bridge: terrain-type grid, dimensions, and initial unit
@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import operator
 import os
 import re
 from typing import Any, Callable, Dict, List, Optional
@@ -163,29 +164,65 @@ CH_TILE_CONFIG_ID = 0x07  # -> asset table (compressed tileset config)
 CH_MAIN_LAYER_ID = 0x08   # -> asset table (compressed map tile layer)
 CH_EVENT_DATA_ID = 0x74   # -> asset table (ChapterEventGroup*)
 CH_TITLE_TEXT_ID = 0x70   # u16 text id
+CH_OBJECTIVE_TEXT_ID = 0x88  # u16 text id (status screen, e.g. "Defeat O'Neill")
+CH_GOAL_TEXT_ID = 0x8A    # u16 text id (goal window, e.g. "Defeat boss")
+CH_GOAL_TYPE = 0x8C       # u8 GOAL_TYPE_* -> GOAL_TYPES
+CH_PROTECT_CHAR_ID = 0x8E # u8 character id, 0 = none
 
 # struct ChapterEventGroup: script pointers; beginningSceneEvents loads the
 # chapter's initial units (player/enemy/ally) via LOU commands.
+CEG_TURN_EVENTS = 0x00
+CEG_LOCATION_EVENTS = 0x08
+CEG_MISC_EVENTS = 0x0C
 CEG_PLAYER_UNITS = 0x28
+CEG_ENCOUNTER_ENEMIES = 0x3C
 CEG_BEGINNING_SCENE = 0x48
-CEG_FIELD_COUNT = 20      # number of pointer fields (used to bound scripts)
+CEG_ENDING_SCENE = 0x4C
 
-# Beginning-scene event opcodes the unit interpreter understands. Every command
-# spans 2 * (LSB >> 4) bytes; all of these are the 8-byte form:
-#   LOU   (0x2C40..0x2C43) "LOAD1/2/..": u16 code, u16 arg, u32 UnitDefinition*.
-#         Loads a unit array; each unit first walks to its REDA tile.
-#   SVAL  (0x0540) "set event slot": u16 code, u16 slot, u32 value. When slot is
-#         0x0B (slotB) the value is a packed (x, y) coordinate that the next
-#         coordinate-targeted MOVE consumes.
-#   MOVE  (0x2F40..0x2F4F) MOVE/MOVEONTO/MOVE_1STEP/MOVEFORCED: u16 code,
-#         u16 speed, u16 charId, u16 coord (x = low byte, y = high byte). This is
-#         what actually places cutscene-repositioned units on their turn-1 tile.
-SVAL_CODE = 0x0540
-SVAL_COORD_SLOT = 0x0B    # slotB: holds a (x, y) for coordinate-targeted MOVEs
-MOVE_CODE_BASE = 0x2F40   # MOVE family is 0x2F40..0x2F4F (same 8-byte layout)
-MOVE_COORD_REF = 0xFFFE   # MOVE charId sentinel: target the unit at slotB's coord
+# Event script commands: u16 code = command << 8 | length in u16s << 4 | sub-command
+# (fireemblem8u enums event_cmd_idx and event_sub_cmd_idx).
+EV_END = 0x01             # sub 0 (ENDA) returns, sub 1 (ENDB) ends everything
+EV_FLAG_SET = 0x02
+EV_FLAG_CHECK = 0x03
+EV_RANDOM = 0x04
+EV_SET_SLOT = 0x05
+EV_SLOT_OP = 0x06
+EV_QUEUE_OP = 0x07
+EV_LABEL_CODE = 0x0820
+EV_GOTO = 0x09
+EV_CALL = 0x0A
+EV_BRANCH = 0x0C          # sub: BEQ, BNE, BGE, BGT, BLE, BLT
+EV_CHECK_GAME = 0x19
+EV_LOAD_CONFIG = 0x2B
+EV_LOAD_UNITS = 0x2C
+EV_CHECK_AT = 0x2E
+EV_MOVE = 0x2F
+EV_SPAWN = 0x32
+EV_CHECK_UNIT = 0x33
+EV_UNIT_STATE = 0x34
+EV_CHECK_AREA = 0x36
+EV_GIVE_ITEM = 0x37       # sub 0 gives the item in slot 3
+EV_PREP_SCREEN = 0x3E
+
+SLOT_OPS = (operator.add, operator.sub, operator.mul, operator.floordiv, operator.mod,
+            operator.and_, operator.or_, operator.xor, operator.lshift, operator.rshift)
+SVAL_COORD_SLOT = 0x0B    # slot B: packed (x, y)
+EIRIKA_ID, EPHRAIM_ID = 0x01, 0x0F
+CHAR_LEADER = 0x0000      # character argument: the route's lord
+CHAR_AT_SLOT_B = 0xFFFE   # character argument: the unit standing at slot B
+CHAR_IN_SLOT_2 = 0xFFFD   # character argument: the id held in slot 2
+
+MOVE_TO, MOVE_ONTO, MOVE_STEP, MOVE_DEFINED = range(4)
+MOVE_DIRECTIONS = ((-1, 0), (1, 0), (0, 1), (0, -1))
+
+STATE_HIDE, STATE_REVEAL = 0x0, 0x1
+STATE_FACTIONS = {0x2: "blue", 0x3: "green", 0x4: "red"}
+STATE_SET_DEPLOYED = 0x8
+STATE_CLEAR_BLUE, STATE_CLEAR_GREEN, STATE_CLEAR_RED = 0xA, 0xB, 0xC
+STATE_REMOVE = (0xD, 0xE, 0xF)
+
+INVENTORY_SIZE = 5
 GENERIC_CHAR_BASE = 0x80  # charId >= this = reusable autofill minion (dups allowed)
-HIDE_TILE = (0, 0)        # MOVE destination that hides/despawns a unit mid-cutscene
 UNITDEF_STRIDE = 0x14     # struct UnitDefinition size
 
 # struct UnitDefinition fields past the packed position word (offset 0x04):
@@ -202,6 +239,39 @@ UNITDEF_REDA_PTR = 0x08
 # is layout-safe. A unit's real turn-1 tile is the LAST waypoint's (x, y) -- see
 # the position note on `_parse_unit_def`.
 REDA_STRIDE = 0x08
+
+# --- Objectives --------------------------------------------------------------
+GOAL_TYPES = {0: "seize", 1: "rout", 2: "survive", 3: "defeat_boss"}
+
+# Event-list entries (gEventListCmdInfoTable): u16 command, u16 flag set when it
+# fires, u32 script, then command-specific arguments. Lengths are in u32 words.
+EVENT_LIST_LENGTHS = (1, 3, 3, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4)
+EVENT_CMD_FLAG = 0x01     # u32 flag to test
+EVENT_CMD_TURN = 0x02     # u8 first turn, u8 last turn, u16 faction
+EVENT_CMD_LOCATION = 0x05 # u8 x, u8 y, u16 tile command
+TILE_COMMAND_SEIZE = 0x11
+TURN_PHASES = (0x00, 0x80, 0x40)  # player, enemy, other
+
+# Event flags (include/constants/event-flags.h).
+EVFLAG_DEFEAT_BOSS = 0x02
+EVFLAG_WIN = 0x03
+EVFLAG_DEFEAT_ALL = 0x06
+EVFLAG_GAMEOVER = 0x65
+
+# gDefeatTalkList: struct DefeatTalkEnt { u16 pid; u8 route, chapter; u16 flag,
+# msg; u32 event }, terminated by pid 0xFFFF. When a character dies the engine
+# sets `flag`, which is how a boss kill or a lord's death ends the chapter.
+DEFEAT_TALK_TABLE = 0x089ECD4C
+DEFEAT_TALK_STRIDE = 0x0C
+ANY_CHAPTER = 0xFF
+EIRIKA_ONLY_CHAPTERS = {*range(0x00, 0x05), *range(0x06, 0x09), *range(0x0A, 0x0F), 0x3D}
+EPHRAIM_ONLY_CHAPTERS = {0x05, *range(0x17, 0x1C), 0x3E}
+
+# Huffman-compressed text: gMsgTable (u32 pointer per text id) and its tree.
+# A tree node is u16 left, u16 right; a leaf has bit 31 set and 1-2 characters.
+TEXT_TABLE = 0x0815D48C
+TEXT_TREE = 0x0815A72C
+TEXT_TREE_ROOT_PTR = 0x0815D488
 
 FACTION_NAMES = {0: "blue", 1: "green", 2: "red", 3: "purple"}
 
@@ -279,6 +349,15 @@ ITYPE_NAMES = {
     6: "LIGHT", 7: "DARK", 8: "BALLISTA", 9: "ITEM", 10: "DRAGON",
     11: "MONSTER", 12: "DANCE",
 }
+
+# Effective damage (ComputeBattleUnitAttack, bmbattle.c). ItemData+0x10 points to a
+# 0-terminated list of class ids. Might plus the weapon-triangle bonus is tripled
+# against them, or doubled for the items the battle code hardcodes here:
+# Excalibur, Sieglinde, Ivaldi, Vidofnir, Audhulma, Siegmund, Garm, Nidhogg.
+EFFECTIVE_X2_ITEMS = {0x3E, 0x85, 0x87, 0x8E, 0x91, 0x92, 0x93, 0x94}
+# ItemEffectiveness_Flier and _FlierAndMonsters: a target carrying an item with
+# NEGATE_FLYING (Delphi Shield) ignores weapons that use either of these lists.
+FLIER_EFFECTIVE_LISTS = {0x088ADF2A, 0x088ADEF1}
 
 # ItemData.attributes bits (include/bmitem.h). The LOCK_n bits mark a weapon as
 # restricted: only a unit whose class/character carries the matching CA_LOCK_n
@@ -500,6 +579,22 @@ def parse_classes(rom: Rom, addr: int, stride: int, count: int) -> List[Dict[str
     return out
 
 
+def _item_effectiveness(rom: Rom, item_id: int, list_ptr: int) -> Dict[str, Any]:
+    ids: List[int] = []
+    addr = list_ptr
+    while rom.in_rom(addr) and rom.u8(addr):
+        if rom.u8(addr) not in ids:
+            ids.append(rom.u8(addr))
+        addr += 1
+    return {
+        "effective_class_ids": ids,
+        "effective_classes": [names.class_name(c) for c in ids],
+        "effective_multiplier": (2 if item_id in EFFECTIVE_X2_ITEMS else 3) if ids else 1,
+        "effective_negated_by": ("NEGATE_FLYING" if list_ptr in FLIER_EFFECTIVE_LISTS
+                                 else None),
+    }
+
+
 def parse_items(rom: Rom, addr: int, stride: int, count: int) -> List[Dict[str, Any]]:
     out = []
     for i in range(count):
@@ -531,6 +626,7 @@ def parse_items(rom: Rom, addr: int, stride: int, count: int) -> List[Dict[str, 
             "weapon_exp_gain": rom.u8(b + 0x20),
         }
         entry.update(_decode_range(rom.u8(b + 0x19)))
+        entry.update(_item_effectiveness(rom, i, rom.u32(b + 0x10)))
         out.append(entry)
     return out
 
@@ -727,7 +823,7 @@ def cmd_chapter(args: argparse.Namespace) -> None:
 
     chapter = {
         "name": args.name,
-        "objective": args.objective,  # FE8 objectives are event-driven; user-supplied
+        "objective": args.objective,  # not in the live snapshot; user-supplied
         "source_frame": state.get("frame"),
         "map": {"w": m["w"], "h": m["h"], "terrain": m["terrain"]},
         "units": units,
@@ -770,35 +866,20 @@ def decode_terrain(rom: Rom, ch_base: int, asset_table: int) -> Optional[Dict[st
     return {"w": w, "h": h, "terrain": grid}
 
 
-def _reda_final_position(rom: Rom, reda_count: int, reda_ptr: int,
-                         map_w: int, map_h: int) -> Optional[tuple]:
-    """Resolve a unit's real turn-1 tile from its REDA move script.
+def _reda_final_position(rom: Rom, reda_count: int, reda_ptr: int) -> Optional[tuple]:
+    """Resolve where a unit ends up after its REDA move script.
 
     This mirrors the game's own `GenUnitDefinitionFinalPosition` (muctrl.c): a
     UnitDefinition's packed (x, y) at offset 0x04 is only the *loading* tile --
     where the unit first blinks onto the map, frequently an off-screen edge or a
     cutscene staging square. If the unit has a REDA array (`redaCount != 0`) it
-    then walks to the LAST waypoint, and THAT tile is where it actually fights
-    from on turn 1. We read the final REDA entry's packed position word the same
-    way (6-bit x, 6-bit y).
-
-    Returns None (caller falls back to the loading tile) when there is no REDA
-    or the resolved tile lands off the map -- the latter happens for the handful
-    of cutscene-only actors whose final waypoint walks them off an edge to
-    despawn (e.g. a third, red "Selena" on Ephraim Ch10). Those are never turn-1
-    combatants, so keeping the on-map loading tile is both safer for consumers
-    that index the terrain grid and closer to the truth.
+    then walks to the LAST waypoint. We read the final REDA entry's packed
+    position word the same way (6-bit x, 6-bit y). Returns None without a REDA.
     """
     if reda_count <= 0 or not rom.in_rom(reda_ptr):
         return None
-    last = reda_ptr + (reda_count - 1) * REDA_STRIDE
-    if not rom.in_rom(last):
-        return None
-    word = rom.u32(last)
-    x, y = word & 0x3F, (word >> 6) & 0x3F
-    if x >= map_w or y >= map_h:
-        return None
-    return x, y
+    word = rom.u32(reda_ptr + (reda_count - 1) * REDA_STRIDE)
+    return word & 0x3F, (word >> 6) & 0x3F
 
 
 def _interpret_ai(ai1: int, ai2: int, config: List[int]) -> Dict[str, Any]:
@@ -850,10 +931,16 @@ def _interpret_ai(ai1: int, ai2: int, config: List[int]) -> Dict[str, Any]:
     }
 
 
-def _parse_unit_def(rom: Rom, addr: int, map_w: int, map_h: int) -> Dict[str, Any]:
+def _default_class(rom: Rom, char_id: int) -> int:
+    table, stride, _ = DEFAULT_CHARACTERS
+    return rom.u8(table + (char_id - 1) * stride + 0x05)
+
+
+def _parse_unit_def(rom: Rom, addr: int) -> Dict[str, Any]:
     b = rom._off(addr)
     d = rom.data
-    char_id, class_id = d[b], d[b + 1]
+    char_id = d[b]
+    class_id = d[b + 1] or _default_class(rom, char_id)
     packed = d[b + 3]
     pos = d[b + 4] | (d[b + 5] << 8)
     faction = (packed >> 1) & 0x3
@@ -865,7 +952,7 @@ def _parse_unit_def(rom: Rom, addr: int, map_w: int, map_h: int) -> Dict[str, An
     # else the loading tile (the game's GenUnitDefinitionFinalPosition path).
     reda_count = d[b + UNITDEF_REDA_COUNT]
     reda_ptr = rom.u32(addr + UNITDEF_REDA_PTR)
-    final = _reda_final_position(rom, reda_count, reda_ptr, map_w, map_h)
+    final = _reda_final_position(rom, reda_count, reda_ptr)
     x, y = final if final is not None else (load_x, load_y)
     walked = final is not None and (x, y) != (load_x, load_y)
 
@@ -902,138 +989,326 @@ def _parse_unit_def(rom: Rom, addr: int, map_w: int, map_h: int) -> Dict[str, An
     }
 
 
-def _valid_unit_array(rom: Rom, addr: int, valid_classes: set,
-                      map_w: int, map_h: int, max_units: int = 64) -> int:
-    """Return the unit count if addr is a well-formed UnitDefinition array.
+class EventInterpreter:
+    """Run chapter event scripts the way the engine does, tracking only units.
 
-    An array is a run of 0x14-byte entries ending in a charIndex-0 terminator;
-    every entry's classIndex must be a real class id AND its (x, y) must fall
-    inside the chapter's map bounds. Returns 0 (falsy) when the data does not
-    look like a unit array. The map-bounds test is essential: several non-load
-    event commands (e.g. 0x0A40) carry a u32 that happens to satisfy the class
-    check, but their "positions" land far outside the map (e.g. (36, 61)), so
-    bounding by (map_w, map_h) rejects that garbage.
+    Follows calls and branches for a fresh Normal-mode save (no tutorial), so a
+    cutscene's actors are gone once the script clears them. A blue unit that
+    already exists keeps its items when loaded again. ASMC routines are native
+    code and are skipped; random checks resolve to 0.
     """
-    count = 0
-    while count < max_units:
-        entry = addr + count * UNITDEF_STRIDE
-        if not rom.in_rom(entry) or rom.in_rom(entry + UNITDEF_STRIDE) is False:
-            return 0
-        char_id = rom.u8(entry)
-        if char_id == 0:
-            break
-        class_id = rom.u8(entry + 1)
-        if class_id == 0 or class_id not in valid_classes:
-            return 0
-        pos = rom.u8(entry + 4) | (rom.u8(entry + 5) << 8)
-        if (pos & 0x3F) >= map_w or ((pos >> 6) & 0x3F) >= map_h:
-            return 0
-        count += 1
-    return count
+
+    MAX_STEPS = 20000
+
+    def __init__(self, rom: Rom, index: int, event_group: int,
+                 valid_classes: set, map_w: int, map_h: int) -> None:
+        self.rom = rom
+        self.index = index
+        self.event_group = event_group
+        self.valid_classes = valid_classes
+        self.map_w, self.map_h = map_w, map_h
+        self.units: List[Dict[str, Any]] = []
+        self.slots = [0] * 16
+        self.queue: List[int] = []
+        self.flags: set = set()
+        self.state_bits: set = set()
+        self.skip_reda = False
+        self.load_count = 0
+        self.steps = 0
+
+    def run_opening(self) -> List[Dict[str, Any]]:
+        """Beginning scene, then turn 1's scripted events in phase order.
+
+        Later-phase arrivals count as turn-1 units, matching the labeled maps
+        (e.g. Colm in Ch3, the throne guards in Eirika Ch14).
+        """
+        self.run(self.rom.u32(self.event_group + CEG_BEGINNING_SCENE))
+        turn_events = list(_event_list(
+            self.rom, self.rom.u32(self.event_group + CEG_TURN_EVENTS)))
+        for phase in TURN_PHASES:
+            for cmd, flag, script, arg in turn_events:
+                if (cmd == EVENT_CMD_TURN and self.rom.u8(arg) == 1
+                        and self.rom.u16(arg + 2) == phase and flag not in self.flags):
+                    if flag:
+                        self.flags.add(flag)
+                    self.run(script)
+        units = [u for u in self.units if not u["benched"]]
+        for u in units:
+            if not (0 <= u["x"] < self.map_w and 0 <= u["y"] < self.map_h):
+                u["hidden"] = True
+            if u["hidden"]:
+                u["pos_source"] = "hidden"
+            u["walks_in"] = (not u["hidden"]
+                             and (u["x"], u["y"]) != (u["load_x"], u["load_y"]))
+            del u["benched"], u["cutscene"]
+        return units
+
+    def run(self, script: int) -> None:
+        rom = self.rom
+        if not rom.in_rom(script):
+            return
+        start = pc = script
+        stack: List[tuple] = []
+        while True:
+            self.steps += 1
+            if self.steps > self.MAX_STEPS:
+                raise RuntimeError(f"chapter {self.index:#04x}: event script did not end")
+            code = rom.u16(pc)
+            cmd, sub = code >> 8, code & 0xF
+            next_pc = self._next_command(pc)
+            if cmd == EV_END:
+                if sub == 1 or not stack:
+                    return
+                start, next_pc = stack.pop()
+            elif cmd == EV_CALL:
+                target = rom.u32(pc + 4)
+                if target >= 0x80000000:
+                    target = self.slots[2]
+                if rom.in_rom(target):
+                    stack.append((start, next_pc))
+                    start = next_pc = target
+            elif cmd == EV_GOTO or (cmd == EV_BRANCH and self._branch_taken(pc, sub)):
+                next_pc = self._find_label(start, rom.u16(pc + 2))
+            else:
+                self._execute(cmd, sub, pc)
+            pc = next_pc
+
+    def _next_command(self, pc: int) -> int:
+        length = 2 * ((self.rom.u16(pc) & 0xFF) >> 4)
+        if not length:
+            raise ValueError(f"bad event command {self.rom.u16(pc):#06x} at {pc:#010x}")
+        return pc + length
+
+    def _branch_taken(self, pc: int, sub: int) -> bool:
+        a, b = (self.slots[self.rom.u16(pc + o)] for o in (4, 6))
+        a, b = ((v ^ 0x80000000) - 0x80000000 for v in (a, b))
+        return (a == b, a != b, a >= b, a > b, a <= b, a < b)[sub]
+
+    def _find_label(self, start: int, label: int) -> int:
+        pc = start
+        while self.rom.u32(pc) != (label << 16) | EV_LABEL_CODE:
+            pc = self._next_command(pc)
+        return pc
+
+    def _slot_b_coord(self) -> tuple:
+        value = self.slots[SVAL_COORD_SLOT]
+        return value & 0xFFFF, value >> 16
+
+    def _find(self, char_id: int) -> Optional[Dict[str, Any]]:
+        """First unit with this character id, searching factions as the game does."""
+        if char_id == CHAR_AT_SLOT_B:
+            return self._unit_at(*self._slot_b_coord())
+        if char_id == CHAR_IN_SLOT_2:
+            char_id = self.slots[2] & 0xFFFF
+        elif char_id == CHAR_LEADER:
+            char_id = EPHRAIM_ID if self._chapter_mode() == 3 else EIRIKA_ID
+        for faction in ("blue", "green", "red"):
+            for u in self.units:
+                if u["faction"] == faction and u["char_id"] == char_id:
+                    return u
+        return None
+
+    def _on_map(self) -> List[Dict[str, Any]]:
+        return [u for u in self.units if not u["hidden"] and not u["benched"]]
+
+    def _unit_at(self, x: int, y: int) -> Optional[Dict[str, Any]]:
+        return next((u for u in self._on_map() if (u["x"], u["y"]) == (x, y)), None)
+
+    def _execute(self, cmd: int, sub: int, pc: int) -> None:
+        rom, slots = self.rom, self.slots
+        arg = rom.u16(pc + 2)
+        if cmd in (EV_FLAG_SET, EV_FLAG_CHECK):
+            value = slots[2] if arg >= 0x8000 else arg
+            target = self.flags if sub & 7 else self.state_bits
+            if cmd == EV_FLAG_CHECK:
+                slots[0xC] = int(value in target)
+            elif sub & 8:
+                target.add(value)
+            else:
+                target.discard(value)
+        elif cmd in (EV_RANDOM, EV_CHECK_AREA):
+            slots[0xC] = 0
+        elif cmd == EV_SET_SLOT:
+            slots[arg] = rom.u32(pc + 4)
+        elif cmd == EV_SLOT_OP:
+            a, b = slots[(arg >> 4) & 0xF], slots[(arg >> 8) & 0xF]
+            slots[arg & 0xF] = SLOT_OPS[sub](a, b) & 0xFFFFFFFF
+        elif cmd == EV_QUEUE_OP:
+            if sub == 2:
+                slots[arg] = self.queue.pop(0)
+                slots[0xD] -= 1
+            else:
+                self.queue[slots[0xD]:] = [slots[1 if sub else arg]]
+                slots[0xD] += 1
+        elif cmd == EV_CHECK_GAME:
+            slots[0xC] = {
+                0: self._chapter_mode(),
+                1: self.index,
+                3: 1,
+                4: sum(u["faction"] == "red" for u in self.units),
+                5: sum(u["faction"] == "green" for u in self.units),
+            }.get(sub, 0)
+        elif cmd == EV_LOAD_CONFIG:
+            if sub == 0:
+                self.load_count = arg
+            elif sub == 2:
+                self.skip_reda = True
+        elif cmd == EV_LOAD_UNITS:
+            addr = rom.u32(pc + 4)
+            if sub == 3:
+                addr = rom.u32(self.event_group + CEG_ENCOUNTER_ENEMIES)
+            elif addr >= 0x80000000:
+                addr = slots[2]
+            self._load(addr, cutscene=sub == 1 or arg == 2)
+        elif cmd == EV_CHECK_AT:
+            u = self._unit_at(arg & 0xFF, arg >> 8) if sub == 0 else None
+            slots[0xC] = u["char_id"] if u else 0
+        elif cmd == EV_MOVE:
+            self._move(sub & 7, rom.u16(pc + 4), rom.u16(pc + 6))
+        elif cmd == EV_SPAWN:
+            self._spawn(sub, arg, rom.u16(pc + 4))
+        elif cmd == EV_CHECK_UNIT:
+            self._check_unit(sub, arg)
+        elif cmd == EV_UNIT_STATE:
+            self._change_state(sub, arg)
+        elif cmd == EV_GIVE_ITEM and sub == 0:
+            u, item = self._find(arg), slots[3] & 0xFF
+            if u is not None and len(u["items"]) < INVENTORY_SIZE:
+                u["items"].append({"id": item, "name": names.item_name(item)})
+        elif cmd == EV_PREP_SCREEN:
+            self._load(rom.u32(self.event_group + CEG_PLAYER_UNITS), cutscene=False)
+
+    def _chapter_mode(self) -> int:
+        """1 = before the route split, 2 = Eirika's route, 3 = Ephraim's."""
+        if self.index <= 0x09:
+            return 1
+        return 3 if 0x17 <= self.index <= 0x23 or self.index == 0x3E else 2
+
+    def _load(self, addr: int, cutscene: bool) -> None:
+        count, self.load_count = self.load_count or 64, 0
+        skip_reda, self.skip_reda = self.skip_reda, False
+        if not self.rom.in_rom(addr):
+            return
+        occupied = {(u["x"], u["y"]) for u in self._on_map()}
+        for _ in range(count):
+            if self.rom.u8(addr) == 0:
+                break
+            if self.rom.u8(addr + 1) not in self.valid_classes | {0}:
+                raise ValueError(f"chapter {self.index:#04x}: bad unit at {addr:#010x}")
+            u = _parse_unit_def(self.rom, addr)
+            if skip_reda:
+                u["x"], u["y"], u["pos_source"] = u["load_x"], u["load_y"], "load"
+            has_reda = self.rom.u8(addr + UNITDEF_REDA_COUNT) and not skip_reda
+            addr += UNITDEF_STRIDE
+            # The game won't load a stationary enemy onto an occupied tile.
+            if u["faction"] == "red" and not has_reda and (u["x"], u["y"]) in occupied:
+                continue
+            self._place(u, cutscene)
+
+    def _place(self, u: Dict[str, Any], cutscene: bool) -> None:
+        """Add a unit, or reposition the blue unit that already has its id.
+
+        The game keeps the existing unit's inventory. We have no carried-over
+        party, so one first loaded empty-handed takes the first items listed.
+        """
+        old = next((o for o in self.units if o["faction"] == "blue"
+                    and o["char_id"] == u["char_id"]), None)
+        if old is None:
+            u.update(benched=False, cutscene=cutscene and u["faction"] == "blue")
+            self.units.append(u)
+            return
+        for k in ("faction", "x", "y", "load_x", "load_y", "pos_source"):
+            old[k] = u[k]
+        if not old["items"]:
+            old["items"], old["level"] = u["items"], u["level"]
+        old["hidden"] = old["benched"] = False
+        old["cutscene"] = old["cutscene"] and cutscene
+
+    def _spawn(self, sub: int, char_id: int, pos: int) -> None:
+        if char_id == CHAR_IN_SLOT_2:
+            char_id = self.slots[2] & 0xFFFF
+        x, y = self._slot_b_coord() if pos & 0x8080 else (pos & 0xFF, pos >> 8)
+        table, stride, _ = DEFAULT_CHARACTERS
+        char = table + (char_id - 1) * stride
+        class_id = _default_class(self.rom, char_id)
+        self._place({
+            "faction": FACTION_NAMES[0 if sub == 0xF else sub],
+            "char_id": char_id,
+            "char": names.character_name(char_id),
+            "class_id": class_id,
+            "class": names.class_name(class_id),
+            "x": x, "y": y, "load_x": x, "load_y": y,
+            "pos_source": "load", "hidden": False, "walks_in": False,
+            "level": self.rom.u8(char + 0x0B),
+            "autolevel": False,
+            "item_drop": True,
+            "items": [],
+            "ai": _interpret_ai(0, 0, [0, 0]),
+        }, cutscene=sub == 0xF)
+
+    def _move(self, kind: int, char_id: int, dest: int) -> None:
+        u = self._find(char_id)
+        if u is None:
+            return
+        if kind == MOVE_TO:
+            u["x"], u["y"] = dest & 0xFF, dest >> 8
+        elif kind == MOVE_ONTO:
+            target = self._find(dest)
+            if target is None:
+                return
+            u["x"], u["y"] = target["x"], target["y"]
+        elif kind == MOVE_STEP:
+            dx, dy = MOVE_DIRECTIONS[dest]
+            u["x"], u["y"] = u["x"] + dx, u["y"] + dy
+        elif kind == MOVE_DEFINED:
+            # The queue holds two-word REDA entries; the last is the destination.
+            entries = self.slots[0xD] // 2
+            if not entries:
+                return
+            word = self.queue[(entries - 1) * 2]
+            u["x"], u["y"] = word & 0x3F, (word >> 6) & 0x3F
+        u["pos_source"] = "move"
+
+    def _check_unit(self, sub: int, char_id: int) -> None:
+        u = self._find(char_id)
+        self.slots[0xC] = 0 if u is None else {
+            0: 1, 2: 1, 3: 1,
+            5: {"blue": 0, "green": 1, "red": 2}[u["faction"]],
+            6: (u["x"] & 0xFFFF) | (u["y"] & 0xFFFF) << 16,
+            7: u["class_id"],
+        }.get(sub, 0)
+
+    def _change_state(self, sub: int, char_id: int) -> None:
+        if sub == STATE_CLEAR_BLUE:
+            # Cutscene actors are deleted; party members only leave the map.
+            self.units = [u for u in self.units if not u["cutscene"]]
+            for u in self.units:
+                u["benched"] = u["benched"] or u["faction"] == "blue"
+            return
+        if sub in (STATE_CLEAR_GREEN, STATE_CLEAR_RED):
+            gone = "green" if sub == STATE_CLEAR_GREEN else "red"
+            self.units = [u for u in self.units if u["faction"] != gone]
+            return
+        u = self._find(char_id)
+        if u is None:
+            return
+        if sub in (STATE_HIDE, STATE_REVEAL):
+            u["hidden"] = sub == STATE_HIDE
+        elif sub in STATE_FACTIONS:
+            u["faction"] = STATE_FACTIONS[sub]
+        elif sub == STATE_SET_DEPLOYED:
+            u["benched"] = self.slots[1] == 0
+        elif sub in STATE_REMOVE:
+            self.units = [o for o in self.units if o is not u]
 
 
-def _find_unit_at(units: List[Dict[str, Any]], coord) -> Optional[int]:
-    """Index of the first live (non-hidden) unit standing on `coord`, or None.
-
-    Used to resolve coordinate-targeted MOVEs (charId 0xFFFE): the event stores
-    the unit's current tile in slotB, so we locate the unit by position.
-    """
-    x, y = coord
-    for i, u in enumerate(units):
-        if not u["hidden"] and u["x"] == x and u["y"] == y:
-            return i
-    return None
-
-
-def collect_chapter_units(rom: Rom, event_group: int, script_ptrs: List[int],
-                          valid_classes: set, map_w: int, map_h: int) -> List[Dict[str, Any]]:
-    """Interpret beginningSceneEvents to recover each unit's turn-1 tile.
-
-    A chapter's opening is a cutscene, and a unit's real turn-1 position is the
-    end state of a small sequence the engine runs: LOAD a UnitDefinition array
-    (the unit appears and walks its REDA intro to `x`/`y`), then zero or more
-    event MOVE commands reposition it. The raw load/REDA tile is therefore only
-    correct for units that are never MOVEd afterward -- cutscene-heavy chapters
-    (e.g. Ch1's Grado enemies) MOVE units well away from where they loaded.
-
-    So we execute the script linearly rather than just scraping LOAD arrays:
-
-    - LOU (0x2C40..0x2C43): load the array. A reload of an already-present named
-      unit (charId < 0x80) updates it in place -- this is how the engine avoids
-      duplicating Eirika/Seth across a multi-phase intro -- while autofill minions
-      (charId >= 0x80) may legitimately repeat, so they are kept distinct.
-    - SVAL (0x0540) slot 0x0B: remember a coordinate in slotB.
-    - MOVE (0x2F40..0x2F4F): set the target unit's tile. A named charId addresses
-      that unit directly; charId 0xFFFE addresses "the unit at slotB" (looked up
-      by its current tile). A MOVE to (0,0) hides the unit off-map (its real
-      turn-1 tile is then not statically knowable -- flagged via `hidden`).
-
-    Branches/difficulty conditionals are not evaluated (we run every command in
-    order), so a rare hard-mode-only MOVE could be applied; callers should treat
-    chapters with `hidden` units as low-confidence. CALLs are not followed.
-    """
+def collect_chapter_units(rom: Rom, index: int, event_group: int, valid_classes: set,
+                          map_w: int, map_h: int) -> List[Dict[str, Any]]:
+    """Units on the map when the player first gets control, with their items."""
     if not rom.in_rom(event_group):
         return []
-    begin = rom.u32(event_group + CEG_BEGINNING_SCENE)
-    if not rom.in_rom(begin):
-        return []
-    import bisect
-    j = bisect.bisect_right(script_ptrs, begin)
-    bound = script_ptrs[j] if j < len(script_ptrs) else begin + 0x2000
-
-    units: List[Dict[str, Any]] = []
-    by_char: Dict[int, int] = {}     # charId -> index of its latest loaded instance
-    seen_arrays = set()
-    slot_coord = None                # slotB: (x, y) for coordinate-targeted MOVEs
-    addr = begin
-    while addr < bound:
-        code = rom.u16(addr)
-        length = 2 * ((code & 0xFF) >> 4)
-        if length < 4:
-            break
-        if length == 8 and (code & 0xFFF0) == MOVE_CODE_BASE:
-            cid = rom.u16(addr + 4)
-            crd = rom.u16(addr + 6)
-            dest = (crd & 0xFF, (crd >> 8) & 0xFF)
-            if cid >= MOVE_COORD_REF:
-                idx = _find_unit_at(units, slot_coord) if slot_coord is not None else None
-            else:
-                idx = by_char.get(cid)
-            if idx is not None:
-                u = units[idx]
-                u["x"], u["y"] = dest
-                # (0,0) is the explicit "hide" tile; a MOVE past the map edge is
-                # the same thing -- a cutscene actor walking off-screen to leave.
-                hidden = (dest == HIDE_TILE
-                          or dest[0] >= map_w or dest[1] >= map_h)
-                u["hidden"] = hidden
-                u["pos_source"] = "hidden" if hidden else "move"
-                u["walks_in"] = (not hidden) and dest != (u["load_x"], u["load_y"])
-        elif length == 8 and code == SVAL_CODE and rom.u16(addr + 2) == SVAL_COORD_SLOT:
-            val = rom.u32(addr + 4)
-            slot_coord = (val & 0xFFFF, (val >> 16) & 0xFFFF)
-        elif length == 8:
-            # Any other 8-byte command whose u32 argument points at a well-formed
-            # UnitDefinition array is a unit load. LOU uses 0x2C40..0x2C43, but
-            # 0x0540 (SVAL) doubles as a load when its slot holds an array pointer
-            # instead of a coordinate, so we key off the pointer, not the opcode.
-            # (Real MOVE coords / slotB values aren't ROM pointers, and those are
-            # already handled above, so they can't be misread as loads.)
-            ptr = rom.u32(addr + 4)
-            if rom.in_rom(ptr) and ptr not in seen_arrays:
-                n = _valid_unit_array(rom, ptr, valid_classes, map_w, map_h)
-                if n:
-                    seen_arrays.add(ptr)
-                    for k in range(n):
-                        u = _parse_unit_def(rom, ptr + k * UNITDEF_STRIDE, map_w, map_h)
-                        cid = u["char_id"]
-                        if cid < GENERIC_CHAR_BASE and cid in by_char:
-                            units[by_char[cid]] = u      # engine reload -> dedup
-                        else:
-                            by_char[cid] = len(units)
-                            units.append(u)
-        addr += length
-    return units
+    return EventInterpreter(rom, index, event_group, valid_classes,
+                            map_w, map_h).run_opening()
 
 
 def _stacked_tile_count(units: List[Dict[str, Any]]) -> int:
@@ -1062,8 +1337,8 @@ def _position_flags(units: List[Dict[str, Any]]) -> Dict[str, Any]:
     warnings: List[str] = []
     if hidden:
         warnings.append(
-            f"{hidden} unit(s) hidden during the opening cutscene (MOVEd to (0,0) "
-            f"or off the map edge); their turn-1 tiles are not statically "
+            f"{hidden} unit(s) hidden during the opening cutscene "
+            f"(removed from view or moved off the map edge); their turn-1 tiles are not statically "
             f"recoverable -- use the live `chapter` bridge snapshot for this map")
     if stacked:
         warnings.append(
@@ -1072,6 +1347,123 @@ def _position_flags(units: List[Dict[str, Any]]) -> Dict[str, Any]:
     confidence = "low" if hidden else ("medium" if stacked else "high")
     return {"confidence": confidence, "hidden_units": hidden,
             "stacked_units": stacked, "warnings": warnings}
+
+
+# ---------------------------------------------------------------------------
+# Objectives
+# ---------------------------------------------------------------------------
+def decode_text(rom: Rom, text_id: int) -> str:
+    """Decompress a message to one line, dropping padding control codes."""
+    addr = rom.u32(TEXT_TABLE + text_id * 4)
+    root = rom.u32(rom.u32(TEXT_TREE_ROOT_PTR))
+    node = root
+    out = bytearray()
+    while True:
+        byte = rom.u8(addr)
+        addr += 1
+        for bit in range(8):
+            child = (node >> 16) if (byte >> bit) & 1 else (node & 0xFFFF)
+            node = rom.u32(TEXT_TREE + child * 4)
+            if not node & 0x80000000:
+                continue
+            low, high = node & 0xFF, (node >> 8) & 0xFF
+            if low == 0:
+                text = out.decode("cp1252", "replace").replace("\x01", " ")
+                return re.sub(r"[\x00-\x1f]", "", text)
+            out.append(low)
+            if high:
+                out.append(high)
+            node = root
+
+
+def parse_defeat_flags(rom: Rom) -> List[Dict[str, int]]:
+    entries = []
+    addr = DEFEAT_TALK_TABLE
+    while rom.u16(addr) != 0xFFFF:
+        entries.append({"char_id": rom.u16(addr), "chapter": rom.u8(addr + 3),
+                        "flag": rom.u16(addr + 4)})
+        addr += DEFEAT_TALK_STRIDE
+    return entries
+
+
+def _event_list(rom: Rom, addr: int):
+    """Yield (command, flag, script, argument address) for an event list."""
+    while rom.in_rom(addr):
+        cmd = rom.u16(addr)
+        if cmd == 0 or cmd >= len(EVENT_LIST_LENGTHS):
+            return
+        yield cmd, rom.u16(addr + 2), rom.u32(addr + 4), addr + 8
+        addr += EVENT_LIST_LENGTHS[cmd] * 4
+
+
+def _win_conditions(rom: Rom, event_group: int, boss_id: Optional[int],
+                    map_w: int, map_h: int) -> List[Dict[str, Any]]:
+    """Every event that wins the chapter: it sets EVFLAG_WIN or runs the ending."""
+    if not rom.in_rom(event_group):
+        return []
+    ending = rom.u32(event_group + CEG_ENDING_SCENE)
+    wins: List[Dict[str, Any]] = []
+    for offset in (CEG_TURN_EVENTS, CEG_LOCATION_EVENTS, CEG_MISC_EVENTS):
+        for cmd, flag, script, arg in _event_list(rom, rom.u32(event_group + offset)):
+            if flag != EVFLAG_WIN and script != ending:
+                continue
+            if cmd == EVENT_CMD_TURN:
+                # Fires as turn N starts, i.e. after surviving N - 1 turns.
+                wins.append({"type": "survive", "survive_turns": rom.u8(arg) - 1})
+            elif cmd == EVENT_CMD_LOCATION and rom.u16(arg + 2) == TILE_COMMAND_SEIZE:
+                x, y = rom.u8(arg), rom.u8(arg + 1)
+                if x < map_w and y < map_h:  # Castle Frelia has an off-map leftover
+                    wins.append({"type": "seize", "seize_pos": [x, y]})
+            elif cmd == EVENT_CMD_FLAG and rom.u32(arg) == EVFLAG_DEFEAT_BOSS:
+                wins.append({"type": "defeat_boss", "target_char_id": boss_id})
+            elif cmd == EVENT_CMD_FLAG and rom.u32(arg) == EVFLAG_DEFEAT_ALL:
+                wins.append({"type": "rout"})
+    return wins
+
+
+def extract_objective(rom: Rom, index: int, ch_base: int, event_group: int,
+                      defeat_flags: List[Dict[str, int]], units: List[Dict[str, Any]],
+                      map_w: int, map_h: int) -> Dict[str, Any]:
+    """Win and loss conditions for a chapter.
+
+    The chapter struct names the displayed goal; the events that end the chapter
+    supply its details and any `alternatives` (e.g. survive *or* defeat boss).
+    Characters whose death sets EVFLAG_GAMEOVER are protected; a lord who is not
+    in the party for this chapter is left out. `unplaced_char_ids` lists referenced
+    characters absent from the turn-1 `units`.
+    """
+    def with_flag(flag: int, chapter: int) -> List[int]:
+        return [e["char_id"] for e in defeat_flags
+                if e["flag"] == flag and e["chapter"] == chapter]
+
+    goal = GOAL_TYPES[rom.u8(ch_base + CH_GOAL_TYPE)]
+    boss_id = next(iter(with_flag(EVFLAG_DEFEAT_BOSS, index)), None)
+    wins = _win_conditions(rom, event_group, boss_id, map_w, map_h)
+    primary = next((w for w in wins if w["type"] == goal), {"type": goal})
+    alternatives = [w for w in wins if w is not primary]
+
+    absent_lord = (EPHRAIM_ID if index in EIRIKA_ONLY_CHAPTERS
+                   else EIRIKA_ID if index in EPHRAIM_ONLY_CHAPTERS else None)
+    protect = [c for c in with_flag(EVFLAG_GAMEOVER, ANY_CHAPTER) if c != absent_lord]
+    protect += with_flag(EVFLAG_GAMEOVER, index)
+    struct_protect = rom.u8(ch_base + CH_PROTECT_CHAR_ID)
+    if struct_protect and struct_protect not in protect:
+        protect.append(struct_protect)
+
+    targets = [w.get("target_char_id") for w in (primary, *alternatives)]
+    placed = {u["char_id"] for u in units}
+    return {
+        "type": goal,
+        "target_char_id": primary.get("target_char_id"),
+        "seize_pos": primary.get("seize_pos"),
+        "survive_turns": primary.get("survive_turns"),
+        "alternatives": alternatives,
+        "protect_char_ids": protect,
+        "unplaced_char_ids": [c for c in (*targets, *protect)
+                              if c is not None and c not in placed],
+        "text": decode_text(rom, rom.u16(ch_base + CH_OBJECTIVE_TEXT_ID)),
+        "goal_text": decode_text(rom, rom.u16(ch_base + CH_GOAL_TEXT_ID)),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1243,25 +1635,6 @@ def reconcile_units_with_labels(units: List[Dict[str, Any]],
     return kept, report
 
 
-def _build_script_bounds(rom: Rom, addr: int, stride: int, count: int,
-                         asset_table: int) -> List[int]:
-    """Sorted set of every event-script pointer across all chapters.
-
-    Scripts are laid out contiguously, so the next pointer above a script's
-    start is a tight, reliable upper bound for walking it.
-    """
-    ptrs = set()
-    for i in range(count):
-        eg = _asset_ptr(rom, asset_table, rom.u8(addr + i * stride + CH_EVENT_DATA_ID))
-        if not rom.in_rom(eg):
-            continue
-        for k in range(CEG_FIELD_COUNT):
-            p = rom.u32(eg + k * 4)
-            if rom.in_rom(p):
-                ptrs.add(p)
-    return sorted(ptrs)
-
-
 # Working fields the opening-event / label pipeline needs internally but that
 # are not part of the published schema; removed before each chapter is written.
 _INTERNAL_UNIT_FIELDS = ("load_x", "load_y", "pos_source", "walks_in")
@@ -1372,17 +1745,16 @@ def cmd_all_chapters(args: argparse.Namespace) -> None:
     addr, stride, count = args.chapters_addr
     asset_table = args.asset_table
 
-    # Precompute the set of real class ids (for validating unit arrays) and the
-    # sorted list of every event-script pointer (for bounding script walks).
+    # Precompute the set of real class ids (for validating unit arrays).
     ca_addr, ca_stride, ca_count = DEFAULT_CLASSES
     valid_classes = {rom.u8(ca_addr + j * ca_stride + 0x04) for j in range(ca_count)}
     valid_classes.discard(0)
-    script_ptrs = _build_script_bounds(rom, addr, stride, count, asset_table)
 
     # Base-stat tables, indexed by id, for offline stat reconstruction of
     # non-autoleveled enemy/ally units (see _attach_static_stats).
     classes_by_id = {c["id"]: c for c in parse_classes(rom, *DEFAULT_CLASSES)}
     chars_by_id = {c["id"]: c for c in parse_characters(rom, *DEFAULT_CHARACTERS)}
+    defeat_flags = parse_defeat_flags(rom)
 
     # Regenerate cleanly: drop any stale chapter JSON from a previous run so the
     # relabeled/renamed files don't leave duplicates behind (the filename scheme
@@ -1414,7 +1786,7 @@ def cmd_all_chapters(args: argparse.Namespace) -> None:
         canon_tag, canon_name = CANONICAL_CHAPTERS.get(i, (internal, internal))
 
         event_group = _asset_ptr(rom, asset_table, rom.u8(b + CH_EVENT_DATA_ID))
-        units = collect_chapter_units(rom, event_group, script_ptrs, valid_classes,
+        units = collect_chapter_units(rom, i, event_group, valid_classes,
                                       terrain["w"], terrain["h"])
 
         # Cross-verify against the labeled highlight map (if one exists for this
@@ -1446,9 +1818,11 @@ def cmd_all_chapters(args: argparse.Namespace) -> None:
             "chapter": canon_name,
             "internal_name": internal,
             "title_text_id": rom.u16(b + CH_TITLE_TEXT_ID),
+            "objective": extract_objective(rom, i, b, event_group, defeat_flags,
+                                           units, terrain["w"], terrain["h"]),
             "map": terrain,
-            # Turn-1 positions come from interpreting the opening event (load ->
-            # REDA intro-walk -> MOVE; see `collect_chapter_units`) and are then
+            # Turn-1 units come from running the opening events (see
+            # `EventInterpreter`) and are then
             # reconciled against the labeled map. `hidden` flags units a cutscene
             # parked off-map. `position` summarises reliability: confidence
             # "high" = every unit on a distinct resolved tile; "medium" = some

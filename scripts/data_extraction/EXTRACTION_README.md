@@ -30,7 +30,11 @@ and every encoded id is annotated with its decomp name (from `fe8_names.py`).
   65 entries, `-1` = impassable/none).
 - **items.json** — weapon type, decoded `attribute_flags`, `might`, `hit`,
   `weight`, `crit`, `max_uses`, `range_min`/`range_max`, `is_weapon`/`is_staff`/
-  `is_magic`, cost, and `required_rank` (+letter).
+  `is_magic`, cost, and `required_rank` (+letter). Effective damage is in
+  `effective_class_ids`/`effective_classes` and `effective_multiplier` (3, or 2
+  for eight sacred/legendary weapons, 1 if none): multiply might plus the
+  weapon-triangle bonus, before adding Str/Mag. `effective_negated_by` is the
+  item flag (Delphi Shield) that cancels it when carried by the target.
 - **characters.json** — default class, affinity, base level, bases, growths,
   `attributes`, `weapon_ranks`.
 - **terrain.json** — one entry per terrain id (0x00–0x40) with `name`, `avoid`,
@@ -67,7 +71,8 @@ python extract.py all-chapters --rom data/fe8.gba --out outputs/chapters
 ```
 
 Writes one `NN_<tag>.json` per chapter (60 real maps). Each has `index`,
-`chapter` (authoritative identity), `internal_name`, `title_text_id`, `map`
+`chapter` (authoritative identity), `internal_name`, `title_text_id`,
+`objective`, `map`
 (`w`, `h`, `[y][x]` terrain grid), a `position` reliability summary, and `units`
 (faction, char/class + ids, `x`/`y`, `level`, `item_drop`, `items`, `ai`, …).
 
@@ -75,12 +80,20 @@ How it works:
 - **Terrain** rebuilds the game's load path: `gChapterDataTable` →
   `gChapterDataAssetTable`, LZ77-decompress the main layer + tileset config,
   then `terrain[y][x] = tilesetTerrainLookup[baseTile >> 2]`.
-- **Turn-1 positions** are recovered by interpreting the opening cutscene
-  command-by-command (unit load → `REDA` intro-walk → event `MOVE`), since a
-  unit's loaded tile is often an off-screen staging square. Each unit's
-  `pos_source` records which step set its tile. Results are then reconciled
+- **Turn-1 units** come from running the chapter's opening events as the game
+  does (`EventInterpreter`): calls, branches, unit loads, moves, removals, and
+  given items such as Eirika's Rapier. Turn 1's scripted events for every phase
+  are included. It assumes a new Normal-mode save, so Hard-only units are left
+  out and party members have their default items. Results are then reconciled
   against labeled maps in `data/maps/labels/` (disable with
   `--no-label-reconcile`) to drop cutscene-only actors and fix displaced tiles.
+- **Objectives** combine three sources: the goal type and text in
+  `ROMChapterData` (`0x88`–`0x8E`), the events that end the chapter (seize tile,
+  survive turns, `alternatives`), and `gDefeatTalkList` (boss and game-over
+  characters). `type` is `seize` / `rout` / `survive` / `defeat_boss`.
+  `survive_turns` counts full turns survived. `unplaced_char_ids` lists
+  referenced characters not on the map at turn 1, such as a boss who arrives
+  later: resolve these before simulating.
 - `ai` decodes `UnitDefinition.ai[4]` into readable fields, including a
   high-level `behavior` slug (`active`, `attack_in_range`, `guard_tile`,
   `heal`, …) and `moves_toward_player`.
@@ -92,9 +105,9 @@ Caveats:
   world-map node), so extraction scans `0x3F` entries and skips gap slots.
 - `position.confidence` is `high` / `medium` / `low`. **Hidden units** (parked
   off-map during the opening) are not statically recoverable — for exact tiles
-  on a `low`-confidence map, use the live `chapter` snapshot. Difficulty
-  branches and `CALL`s aren't followed, and mid-battle reinforcements aren't
-  included. Terrain grids are always exact.
+  on a `low`-confidence map, use the live `chapter` snapshot. Native `ASMC`
+  routines are skipped, random checks resolve to 0, and reinforcements after
+  turn 1 aren't included. Terrain grids are always exact.
 
 ### `chapter` — live snapshot via the bridge
 
@@ -106,8 +119,8 @@ python extract.py chapter --name ch01_border_mulan --objective Rout --out output
 ```
 
 Writes `outputs/chapters/<name>.json` with `map` and per-faction `units`.
-`--objective` is free text (FE8 win conditions live in event scripts, not a
-readable field).
+`--objective` is free text, since the live snapshot has no objective data; use
+`all-chapters` for structured objectives.
 
 ---
 
